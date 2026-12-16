@@ -139,7 +139,7 @@ jobs:
                   b += c
               return b
           try:
-              from pyDes import des, ECB, PAD_NONE
+              from pyDes import des, ECB
           except Exception as e:
               print("legacy auth probe skipped:", e)
               sys.exit(0)
@@ -156,7 +156,7 @@ jobs:
                   sys.exit(0)
               s.sendall(bytes([2]))
               challenge = recvn(s, 16)
-              s.sendall(des(key, ECB, padmode=PAD_NONE).encrypt(challenge))
+              s.sendall(des(key, ECB).encrypt(challenge))
               result = int.from_bytes(recvn(s, 4), "big")
               print("legacy VNC auth:", "OK" if result == 0 else f"FAILED (result {result})")
               s.close()
