@@ -47,6 +47,17 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 https://github.com/novnc/noVNC.git "$HOME/noVNC"
+          # Force legacy VNC auth (type 2). noVNC's Apple/ARD auth (type 30)
+          # is rejected by current macOS Screen Sharing.
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path.home() / "noVNC" / "core" / "rfb.js"
+          s = p.read_text()
+          s2 = re.sub(r"\n\s*securityTypeARD,\n", "\n", s, count=1)
+          if s2 == s:
+              raise SystemExit("noVNC type-30 patch failed")
+          p.write_text(s2)
+          PY
           python3 -m venv "$HOME/novnc-venv"
           "$HOME/novnc-venv/bin/pip" install --quiet --upgrade pip
           "$HOME/novnc-venv/bin/pip" install --quiet websockify numpy
@@ -64,13 +75,19 @@ jobs:
           echo "CONSOLE_USER=$CONSOLE_USER" >> "$GITHUB_ENV"
           echo "Console user: $CONSOLE_USER"
 
-          # Apple auth (noVNC RFB type 30) uses this full password.
+          # Optionally set the console account password (used by native clients);
+          # noVNC now uses legacy VNC auth, so this is not allowed to block setup.
           if ! sudo sysadminctl -resetPasswordFor "$CONSOLE_USER" -newPassword "$VNC_PASSWORD" >/dev/null 2>&1; then
             if ! printf '%s\n' "$VNC_PASSWORD" | sudo dscl . -passwd "/Users/$CONSOLE_USER" >/dev/null 2>&1; then
-              echo "ERROR: could not set the macOS password for $CONSOLE_USER"
-              exit 1
+              echo "WARNING: could not set the macOS account password; legacy VNC auth will be used"
             fi
           fi
+          if sudo dscl . -authonly "$CONSOLE_USER" "$VNC_PASSWORD" >/dev/null 2>&1; then
+            echo "macOS account password: OK"
+          else
+            echo "WARNING: macOS account password was not accepted; using legacy VNC auth"
+          fi
+          sudo sysadminctl -secureTokenStatus "$CONSOLE_USER" 2>&1 || true
 
           K=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
           sudo "$K" -activate -configure -access -on -users "$CONSOLE_USER" -privs -all
@@ -92,6 +109,23 @@ jobs:
           done
           nc -z 127.0.0.1 5900 2>/dev/null || { echo "Screen Sharing is not listening on port 5900"; exit 1; }
           echo "Screen Sharing is listening on port 5900"
+
+          # Report the RFB security types so auth problems are diagnosable.
+          python3 - <<'PY'
+          import socket
+          try:
+              s = socket.create_connection(("127.0.0.1", 5900), 5)
+              s.settimeout(5)
+              print("RFB version:", s.recv(12))
+              s.sendall(b"RFB 003.008\n")
+              n = s.recv(1)
+              if n:
+                  types = list(s.recv(n[0]))
+                  print("RFB security types:", types)
+              s.close()
+          except Exception as e:
+              print("RFB probe failed:", e)
+          PY
 
       - name: Start noVNC behind a quick tunnel
         run: |
@@ -141,14 +175,13 @@ jobs:
           NOVNC_URL="${PUBLIC_URL}/vnc.html?autoconnect=1&resize=scale&reconnect=1"
           echo "NOVNC_URL=$NOVNC_URL" >> "$GITHUB_ENV"
           echo "noVNC: $NOVNC_URL"
-          echo "Username: $CONSOLE_USER"
-          echo "Password: repository secret VNC_PASSWORD (masked)"
+          echo "Password: repository secret VNC_PASSWORD (legacy VNC; if a username is asked, use $CONSOLE_USER)"
           {
             echo "### noVNC ready"
             echo ""
             echo "[Open the macOS desktop]($NOVNC_URL)"
             echo ""
-            echo "Username: \`$CONSOLE_USER\`  •  Password: repository secret \`VNC_PASSWORD\`"
+            echo "Password: repository secret \`VNC_PASSWORD\` (legacy VNC; if a username is asked, use \`$CONSOLE_USER\`)"
             echo ""
             echo "Closes in $DURATION_MIN minutes."
           } >> "$GITHUB_STEP_SUMMARY"
