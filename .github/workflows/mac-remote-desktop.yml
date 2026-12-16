@@ -60,7 +60,7 @@ jobs:
           PY
           python3 -m venv "$HOME/novnc-venv"
           "$HOME/novnc-venv/bin/pip" install --quiet --upgrade pip
-          "$HOME/novnc-venv/bin/pip" install --quiet websockify numpy
+          "$HOME/novnc-venv/bin/pip" install --quiet websockify numpy pyDes
           if ! command -v cloudflared >/dev/null 2>&1; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install cloudflared
           fi
@@ -125,6 +125,43 @@ jobs:
               s.close()
           except Exception as e:
               print("RFB probe failed:", e)
+          PY
+
+          # Verify legacy VNC auth (type 2) before advertising the session.
+          "$HOME/novnc-venv/bin/python" - <<'PY'
+          import os, socket, sys
+          def recvn(s, n):
+              b = b""
+              while len(b) < n:
+                  c = s.recv(n - len(b))
+                  if not c:
+                      raise EOFError("connection closed")
+                  b += c
+              return b
+          try:
+              from pyDes import des, ECB, PAD_NONE
+          except Exception as e:
+              print("legacy auth probe skipped:", e)
+              sys.exit(0)
+          password = os.environ["VNC_PASSWORD"].encode()[:8].ljust(8, b"\0")
+          key = bytes(int(f"{b:08b}"[::-1], 2) for b in password)
+          try:
+              s = socket.create_connection(("127.0.0.1", 5900), 5)
+              s.settimeout(5)
+              recvn(s, 12)
+              s.sendall(b"RFB 003.008\n")
+              types = list(recvn(s, recvn(s, 1)[0]))
+              if 2 not in types:
+                  print("legacy VNC auth: type 2 not offered")
+                  sys.exit(0)
+              s.sendall(bytes([2]))
+              challenge = recvn(s, 16)
+              s.sendall(des(key, ECB, padmode=PAD_NONE).encrypt(challenge))
+              result = int.from_bytes(recvn(s, 4), "big")
+              print("legacy VNC auth:", "OK" if result == 0 else f"FAILED (result {result})")
+              s.close()
+          except Exception as e:
+              print("legacy auth probe failed:", e)
           PY
 
       - name: Start noVNC behind a quick tunnel
