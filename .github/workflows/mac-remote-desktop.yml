@@ -96,7 +96,7 @@ jobs:
       - name: Start noVNC behind a quick tunnel
         run: |
           set -euo pipefail
-          "$HOME/novnc-venv/bin/websockify" --web "$HOME/noVNC" 127.0.0.1:6080 127.0.0.1:5900 > /tmp/websockify.log 2>&1 &
+          nohup "$HOME/novnc-venv/bin/websockify" --web "$HOME/noVNC" 127.0.0.1:6080 127.0.0.1:5900 > /tmp/websockify.log 2>&1 &
           echo $! > /tmp/websockify.pid
           for i in $(seq 1 20); do
             curl -fsS http://127.0.0.1:6080/vnc.html >/dev/null 2>&1 && break
@@ -104,7 +104,7 @@ jobs:
           done
           curl -fsS http://127.0.0.1:6080/vnc.html >/dev/null || { echo "noVNC failed to start"; cat /tmp/websockify.log; exit 1; }
 
-          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 --logfile /tmp/cloudflared.log > /tmp/cloudflared.out 2>&1 &
+          nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 --logfile /tmp/cloudflared.log > /tmp/cloudflared.out 2>&1 &
           echo $! > /tmp/cloudflared.pid
 
           PUBLIC_URL=""
@@ -115,6 +115,21 @@ jobs:
           done
           if [ -z "$PUBLIC_URL" ]; then
             echo "cloudflared failed to start:"
+            tail -30 /tmp/cloudflared.log /tmp/cloudflared.out 2>/dev/null || true
+            exit 1
+          fi
+
+          # Do not advertise a URL until it actually serves noVNC.
+          TUNNEL_OK=0
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 10 "$PUBLIC_URL/vnc.html" >/dev/null 2>&1; then
+              TUNNEL_OK=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$TUNNEL_OK" -ne 1 ]; then
+            echo "Tunnel URL is not reachable: $PUBLIC_URL"
             tail -30 /tmp/cloudflared.log /tmp/cloudflared.out 2>/dev/null || true
             exit 1
           fi
@@ -144,20 +159,25 @@ jobs:
             PID=$(cat /tmp/websockify.pid 2>/dev/null || echo 0)
             if [ "$PID" -gt 0 ] && ! kill -0 "$PID" 2>/dev/null; then
               echo "[$(date)] websockify died, restarting..."
-              "$HOME/novnc-venv/bin/websockify" --web "$HOME/noVNC" 127.0.0.1:6080 127.0.0.1:5900 > /tmp/websockify.log 2>&1 &
+              nohup "$HOME/novnc-venv/bin/websockify" --web "$HOME/noVNC" 127.0.0.1:6080 127.0.0.1:5900 > /tmp/websockify.log 2>&1 &
               echo $! > /tmp/websockify.pid
             fi
 
             PID=$(cat /tmp/cloudflared.pid 2>/dev/null || echo 0)
             if [ "$PID" -gt 0 ] && ! kill -0 "$PID" 2>/dev/null; then
               echo "[$(date)] cloudflared died, restarting (URL will change)..."
-              cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 --logfile /tmp/cloudflared.log > /tmp/cloudflared.out 2>&1 &
+              nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 --logfile /tmp/cloudflared.log > /tmp/cloudflared.out 2>&1 &
               echo $! > /tmp/cloudflared.pid
               sleep 5
               NEW_URL=$(grep -oE 'https://[A-Za-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log /tmp/cloudflared.out 2>/dev/null | head -1 | grep -oE 'https://[A-Za-z0-9-]+\.trycloudflare\.com' || true)
               if [ -n "$NEW_URL" ]; then
                 LAST_URL="${NEW_URL}/vnc.html?autoconnect=1&resize=scale&reconnect=1"
                 echo "New noVNC URL: $LAST_URL"
+                {
+                  echo "### noVNC URL changed"
+                  echo ""
+                  echo "[Open the macOS desktop]($LAST_URL)"
+                } >> "$GITHUB_STEP_SUMMARY"
               fi
             fi
 
