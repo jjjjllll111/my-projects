@@ -119,19 +119,23 @@ jobs:
             exit 1
           fi
 
-          # Do not advertise a URL until it actually serves noVNC.
+          # Quick-tunnel DNS can lag; probe for up to 3 minutes, but never fail the session.
           TUNNEL_OK=0
-          for i in $(seq 1 30); do
-            if curl -fsS --max-time 10 "$PUBLIC_URL/vnc.html" >/dev/null 2>&1; then
+          for i in $(seq 1 90); do
+            if curl -4 -fsS --max-time 10 "$PUBLIC_URL/vnc.html" >/dev/null 2>&1; then
               TUNNEL_OK=1
               break
             fi
             sleep 2
           done
           if [ "$TUNNEL_OK" -ne 1 ]; then
-            echo "Tunnel URL is not reachable: $PUBLIC_URL"
-            tail -30 /tmp/cloudflared.log /tmp/cloudflared.out 2>/dev/null || true
-            exit 1
+            echo "WARNING: public URL not reachable from the runner yet: $PUBLIC_URL"
+            echo "--- DNS ---"
+            nslookup "${PUBLIC_URL#https://}" 2>&1 | tail -10 || true
+            echo "--- curl ---"
+            curl -4 -v --max-time 10 "$PUBLIC_URL/vnc.html" 2>&1 | tail -20 || true
+          else
+            echo "Public URL probe OK"
           fi
 
           NOVNC_URL="${PUBLIC_URL}/vnc.html?autoconnect=1&resize=scale&reconnect=1"
