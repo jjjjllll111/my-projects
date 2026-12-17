@@ -71,6 +71,9 @@ jobs:
           # macOS 26 Screen Sharing empty-framebuffer bug.
           HOMEBREW_NO_AUTO_UPDATE=1 brew install libvncserver cmake
           git clone --depth 1 https://github.com/LibVNC/macVNC.git "$HOME/macVNC"
+          # Whole-frame updates at 60fps saturate the tunnel; cap capture at 15fps.
+          sed -i '' 's/CMTimeMake(1, 60)/CMTimeMake(1, 15)/' "$HOME/macVNC/src/ScreenCapturer.m"
+          grep -n "minimumFrameInterval" "$HOME/macVNC/src/ScreenCapturer.m"
           (
             cd "$HOME/macVNC"
             mkdir -p build
@@ -164,7 +167,7 @@ jobs:
           nohup cloudflared tunnel --no-autoupdate run --token "$CF_TUNNEL_TOKEN" > /tmp/cloudflared.log 2>&1 &
           echo $! > /tmp/cloudflared.pid
 
-          NOVNC_URL="https://$PUBLIC_HOST/vnc.html?autoconnect=1&resize=scale&reconnect=1"
+          NOVNC_URL="https://$PUBLIC_HOST/vnc.html?autoconnect=1&resize=off&quality=4&compression=2&reconnect=1"
           echo "NOVNC_URL=$NOVNC_URL" >> "$GITHUB_ENV"
 
           TUNNEL_OK=0
