@@ -71,9 +71,11 @@ jobs:
           # macOS 26 Screen Sharing empty-framebuffer bug.
           HOMEBREW_NO_AUTO_UPDATE=1 brew install libvncserver cmake
           git clone --depth 1 https://github.com/LibVNC/macVNC.git "$HOME/macVNC"
-          # Whole-frame updates at 60fps saturate the tunnel; cap capture at 15fps.
-          sed -i '' 's/CMTimeMake(1, 60)/CMTimeMake(1, 15)/' "$HOME/macVNC/src/ScreenCapturer.m"
+          # Dirty-rect updates keep bandwidth low; 30fps is then affordable.
+          sed -i '' 's/CMTimeMake(1, 60)/CMTimeMake(1, 30)/' "$HOME/macVNC/src/ScreenCapturer.m"
           grep -n "minimumFrameInterval" "$HOME/macVNC/src/ScreenCapturer.m"
+          curl -fsSL "https://raw.githubusercontent.com/jjjjllll111/my-projects/main/.github/scripts/patch-macvnc.py" -o /tmp/patch-macvnc.py
+          python3 /tmp/patch-macvnc.py "$HOME/macVNC/src/mac.m"
           (
             cd "$HOME/macVNC"
             mkdir -p build
