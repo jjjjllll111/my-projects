@@ -28,7 +28,7 @@ env:
 
 jobs:
   desktop:
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     timeout-minutes: 360
 
     steps:
@@ -67,6 +67,18 @@ jobs:
           if ! command -v cloudflared >/dev/null 2>&1; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install cloudflared
           fi
+          # macVNC: third-party VNC server using ScreenCaptureKit, bypassing the
+          # macOS 26 Screen Sharing empty-framebuffer bug.
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install libvncserver cmake
+          git clone --depth 1 https://github.com/LibVNC/macVNC.git "$HOME/macVNC"
+          (
+            cd "$HOME/macVNC"
+            mkdir -p build
+            cd build
+            cmake .. -DCMAKE_BUILD_TYPE=Release
+            cmake --build . -j"$(sysctl -n hw.ncpu)"
+          )
+          test -x "$HOME/macVNC/build/macVNC.app/Contents/MacOS/macVNC"
 
       - name: Enable Screen Sharing
         run: |
@@ -128,7 +140,20 @@ jobs:
       - name: Start noVNC and named tunnel
         run: |
           set -euo pipefail
-          nohup "$HOME/novnc-venv/bin/websockify" --web "$HOME/noVNC" 127.0.0.1:6080 127.0.0.1:5900 > /tmp/websockify.log 2>&1 &
+          nohup "$HOME/macVNC/build/macVNC.app/Contents/MacOS/macVNC" -rfbport 5901 -passwd "${VNC_PASSWORD:0:8}" > /tmp/macvnc.log 2>&1 &
+          echo $! > /tmp/macvnc.pid
+          for i in $(seq 1 20); do
+            nc -z 127.0.0.1 5901 2>/dev/null && break
+            sleep 1
+          done
+          if ! nc -z 127.0.0.1 5901 2>/dev/null; then
+            echo "macVNC failed to start:"
+            cat /tmp/macvnc.log
+            exit 1
+          fi
+          tail -20 /tmp/macvnc.log || true
+
+          nohup "$HOME/novnc-venv/bin/websockify" --web "$HOME/noVNC" 127.0.0.1:6080 127.0.0.1:5901 > /tmp/websockify.log 2>&1 &
           echo $! > /tmp/websockify.pid
           for i in $(seq 1 20); do
             curl -fsS http://127.0.0.1:6080/vnc.html >/dev/null 2>&1 && break
@@ -180,7 +205,7 @@ jobs:
             PID=$(cat /tmp/websockify.pid 2>/dev/null || echo 0)
             if [ "$PID" -gt 0 ] && ! kill -0 "$PID" 2>/dev/null; then
               echo "[$(date)] websockify died, restarting..."
-              nohup "$HOME/novnc-venv/bin/websockify" --web "$HOME/noVNC" 127.0.0.1:6080 127.0.0.1:5900 > /tmp/websockify.log 2>&1 &
+              nohup "$HOME/novnc-venv/bin/websockify" --web "$HOME/noVNC" 127.0.0.1:6080 127.0.0.1:5901 > /tmp/websockify.log 2>&1 &
               echo $! > /tmp/websockify.pid
             fi
 
@@ -191,11 +216,13 @@ jobs:
               echo $! > /tmp/cloudflared.pid
             fi
 
-            if ! nc -z 127.0.0.1 5900 2>/dev/null; then
-              echo "[$(date)] Screen Sharing is down, restarting the agent..."
-              sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -restart -agent >/dev/null 2>&1 || true
-              sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist >/dev/null 2>&1 || true
-              sleep 5
+            PID=$(cat /tmp/macvnc.pid 2>/dev/null || echo 0)
+            if { [ "$PID" -gt 0 ] && ! kill -0 "$PID" 2>/dev/null; } || ! nc -z 127.0.0.1 5901 2>/dev/null; then
+              echo "[$(date)] macVNC is down, restarting..."
+              kill "$PID" 2>/dev/null || true
+              nohup "$HOME/macVNC/build/macVNC.app/Contents/MacOS/macVNC" -rfbport 5901 -passwd "${VNC_PASSWORD:0:8}" > /tmp/macvnc.log 2>&1 &
+              echo $! > /tmp/macvnc.pid
+              sleep 3
             fi
 
             echo "[$(date)] remaining $(( (END - SECONDS) / 60 )) min; $NOVNC_URL (user: $CONSOLE_USER)"
