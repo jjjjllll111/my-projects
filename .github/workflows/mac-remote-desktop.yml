@@ -28,7 +28,7 @@ env:
 
 jobs:
   desktop:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 360
 
     steps:
