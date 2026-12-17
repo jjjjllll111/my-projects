@@ -1,8 +1,9 @@
 # Temporary macOS desktop:
-# Screen Sharing (5900) -> websockify/noVNC (6080) -> Cloudflare named tunnel
-# route xai.logincore.me -> http://localhost:6080.
+# macVNC (5901) -> wstunnel server (6080) -> Cloudflare named tunnel
+# xai.logincore.me -> http://localhost:6080.
+# Windows: wstunnel client maps remote 5901 to local 5901, then TightVNC.
 # Manual only. Secrets: VNC_PASSWORD, CF_TUNNEL_TOKEN.
-name: macOS Remote Desktop (CF Tunnel)
+name: macOS VNC (wstunnel over CF)
 
 on:
   workflow_dispatch:
@@ -44,32 +45,23 @@ jobs:
           esac
           [ "$DURATION_MIN" -lt 5 ] && DURATION_MIN=5
           [ "$DURATION_MIN" -gt 330 ] && DURATION_MIN=330
+          WSTUNNEL_SECRET="vnc-$(openssl rand -hex 8)"
           echo "DURATION_MIN=$DURATION_MIN" >> "$GITHUB_ENV"
+          echo "WSTUNNEL_SECRET=$WSTUNNEL_SECRET" >> "$GITHUB_ENV"
           echo "Session length: $DURATION_MIN minutes"
 
-      - name: Install noVNC, websockify and cloudflared
+      - name: Install cloudflared, wstunnel and build macVNC
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/novnc/noVNC.git "$HOME/noVNC"
-          # Force legacy VNC auth (type 2); noVNC's Apple/ARD auth fails on macOS.
-          python3 - <<'PY'
-          import pathlib, re
-          p = pathlib.Path.home() / "noVNC" / "core" / "rfb.js"
-          s = p.read_text()
-          s2 = re.sub(r"\n\s*securityTypeARD,\n", "\n", s, count=1)
-          if s2 == s:
-              raise SystemExit("noVNC type-30 patch failed")
-          p.write_text(s2)
-          PY
           python3 -m venv "$HOME/novnc-venv"
           "$HOME/novnc-venv/bin/pip" install --quiet --upgrade pip
-          "$HOME/novnc-venv/bin/pip" install --quiet websockify numpy pillow
+          "$HOME/novnc-venv/bin/pip" install --quiet pillow
           if ! command -v cloudflared >/dev/null 2>&1; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install cloudflared
           fi
           # macVNC: third-party VNC server using ScreenCaptureKit, bypassing the
           # macOS 26 Screen Sharing empty-framebuffer bug.
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install libvncserver cmake
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install libvncserver cmake wstunnel
           git clone --depth 1 https://github.com/LibVNC/macVNC.git "$HOME/macVNC"
           # Dirty-rect updates keep bandwidth low; 30fps is then affordable.
           sed -i '' 's/CMTimeMake(1, 60)/CMTimeMake(1, 30)/' "$HOME/macVNC/src/ScreenCapturer.m"
@@ -142,7 +134,7 @@ jobs:
             echo "screencapture produced no file"
           fi
 
-      - name: Start noVNC and named tunnel
+      - name: Start macVNC, wstunnel and CF tunnel
         run: |
           set -euo pipefail
           nohup "$HOME/macVNC/build/macVNC.app/Contents/MacOS/macVNC" -rfbport 5901 -passwd "${VNC_PASSWORD:0:8}" > /tmp/macvnc.log 2>&1 &
@@ -158,45 +150,39 @@ jobs:
           fi
           tail -20 /tmp/macvnc.log || true
 
-          nohup "$HOME/novnc-venv/bin/websockify" --web "$HOME/noVNC" 127.0.0.1:6080 127.0.0.1:5901 > /tmp/websockify.log 2>&1 &
-          echo $! > /tmp/websockify.pid
+          nohup wstunnel server ws://127.0.0.1:6080 --restrict-to 127.0.0.1:5901 -r "$WSTUNNEL_SECRET" > /tmp/wstunnel.log 2>&1 &
+          echo $! > /tmp/wstunnel.pid
           for i in $(seq 1 20); do
-            curl -fsS http://127.0.0.1:6080/vnc.html >/dev/null 2>&1 && break
+            nc -z 127.0.0.1 6080 2>/dev/null && break
             sleep 1
           done
-          curl -fsS http://127.0.0.1:6080/vnc.html >/dev/null || { echo "noVNC failed to start"; cat /tmp/websockify.log; exit 1; }
+          if ! nc -z 127.0.0.1 6080 2>/dev/null; then
+            echo "wstunnel failed to start:"
+            cat /tmp/wstunnel.log
+            exit 1
+          fi
+          tail -10 /tmp/wstunnel.log || true
 
           nohup cloudflared tunnel --no-autoupdate run --token "$CF_TUNNEL_TOKEN" > /tmp/cloudflared.log 2>&1 &
           echo $! > /tmp/cloudflared.pid
 
-          NOVNC_URL="https://$PUBLIC_HOST/vnc.html?autoconnect=1&resize=off&quality=4&compression=2&reconnect=1"
-          echo "NOVNC_URL=$NOVNC_URL" >> "$GITHUB_ENV"
-
-          TUNNEL_OK=0
-          for i in $(seq 1 30); do
-            if curl -4 -fsS --max-time 10 "$NOVNC_URL" >/dev/null 2>&1; then
-              TUNNEL_OK=1
-              break
-            fi
-            sleep 2
-          done
-          if [ "$TUNNEL_OK" -ne 1 ]; then
-            echo "WARNING: public URL not reachable from the runner yet: $NOVNC_URL"
-            tail -20 /tmp/cloudflared.log || true
-          else
-            echo "Public URL probe OK"
-          fi
-
-          echo "noVNC: $NOVNC_URL"
-          echo "Username (only if asked): $CONSOLE_USER"
+          WSTUNNEL_CMD=".\wstunnel.exe client -L \"tcp://127.0.0.1:5901:127.0.0.1:5901\" -P \"$WSTUNNEL_SECRET\" wss://$PUBLIC_HOST"
+          echo "WSTUNNEL_CMD=$WSTUNNEL_CMD" >> "$GITHUB_ENV"
+          echo "Windows client command:"
+          echo "  \$env:WSTUNNEL_DNS_PREFER_IPV4=\"true\""
+          echo "  $WSTUNNEL_CMD"
           echo "Password: first 8 chars of VNC_PASSWORD"
           {
-            echo "### macOS desktop ready"
+            echo "### macOS VNC ready (wstunnel)"
             echo ""
-            echo "[Open the macOS desktop]($NOVNC_URL)"
+            echo "On Windows, in the folder with \`wstunnel.exe\`:"
             echo ""
-            echo "Username (only if asked): \`$CONSOLE_USER\`"
-            echo "Password: first 8 chars of \`VNC_PASSWORD\` (legacy VNC)"
+            echo '```powershell'
+            echo '$env:WSTUNNEL_DNS_PREFER_IPV4="true"'
+            echo "$WSTUNNEL_CMD"
+            echo '```'
+            echo ""
+            echo "Then TightVNC Viewer -> \`127.0.0.1:5901\`, password: first 8 chars of \`VNC_PASSWORD\`."
             echo ""
             echo "Closes in $DURATION_MIN minutes."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -207,11 +193,11 @@ jobs:
           END=$((SECONDS + DURATION_MIN * 60))
 
           while [ "$SECONDS" -lt "$END" ]; do
-            PID=$(cat /tmp/websockify.pid 2>/dev/null || echo 0)
+            PID=$(cat /tmp/wstunnel.pid 2>/dev/null || echo 0)
             if [ "$PID" -gt 0 ] && ! kill -0 "$PID" 2>/dev/null; then
-              echo "[$(date)] websockify died, restarting..."
-              nohup "$HOME/novnc-venv/bin/websockify" --web "$HOME/noVNC" 127.0.0.1:6080 127.0.0.1:5901 > /tmp/websockify.log 2>&1 &
-              echo $! > /tmp/websockify.pid
+              echo "[$(date)] wstunnel died, restarting..."
+              nohup wstunnel server ws://127.0.0.1:6080 --restrict-to 127.0.0.1:5901 -r "$WSTUNNEL_SECRET" > /tmp/wstunnel.log 2>&1 &
+              echo $! > /tmp/wstunnel.pid
             fi
 
             PID=$(cat /tmp/cloudflared.pid 2>/dev/null || echo 0)
@@ -230,6 +216,6 @@ jobs:
               sleep 3
             fi
 
-            echo "[$(date)] remaining $(( (END - SECONDS) / 60 )) min; $NOVNC_URL (user: $CONSOLE_USER)"
+            echo "[$(date)] remaining $(( (END - SECONDS) / 60 )) min; wstunnel active (user: $CONSOLE_USER)"
             sleep 30
           done
