@@ -24,6 +24,7 @@ env:
   VNC_USER: runner
   VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
   CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+  WSTUNNEL_SECRET: ${{ secrets.WSTUNNEL_SECRET }}
   PUBLIC_HOST: xai.logincore.me
   DURATION_MIN: ${{ github.event.inputs.duration_minutes }}
 
@@ -38,6 +39,7 @@ jobs:
           set -euo pipefail
           [ -n "$VNC_PASSWORD" ] || { echo "Missing repository secret: VNC_PASSWORD"; exit 1; }
           [ -n "$CF_TUNNEL_TOKEN" ] || { echo "Missing repository secret: CF_TUNNEL_TOKEN"; exit 1; }
+          [ -n "$WSTUNNEL_SECRET" ] || { echo "Missing repository secret: WSTUNNEL_SECRET"; exit 1; }
           echo "::add-mask::$VNC_PASSWORD"
           echo "::add-mask::$CF_TUNNEL_TOKEN"
           case "$DURATION_MIN" in
@@ -45,9 +47,7 @@ jobs:
           esac
           [ "$DURATION_MIN" -lt 5 ] && DURATION_MIN=5
           [ "$DURATION_MIN" -gt 330 ] && DURATION_MIN=330
-          WSTUNNEL_SECRET="vnc-$(openssl rand -hex 8)"
           echo "DURATION_MIN=$DURATION_MIN" >> "$GITHUB_ENV"
-          echo "WSTUNNEL_SECRET=$WSTUNNEL_SECRET" >> "$GITHUB_ENV"
           echo "Session length: $DURATION_MIN minutes"
 
       - name: Install cloudflared, wstunnel and build macVNC
