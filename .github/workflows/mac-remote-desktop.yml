@@ -1,8 +1,8 @@
-# Temporary macOS desktop in the browser:
-# macOS Screen Sharing (5900) -> websockify/noVNC (6080) -> Cloudflare quick tunnel.
-# Manual only. Secret: VNC_PASSWORD.
-# Login: username "runner" (printed as Console user), password = VNC_PASSWORD.
-name: macOS Remote Desktop (noVNC)
+# Temporary macOS desktop:
+# Screen Sharing (5900) -> websockify/noVNC (6080) -> Cloudflare named tunnel
+# route xai.logincore.me -> http://localhost:6080.
+# Manual only. Secrets: VNC_PASSWORD, CF_TUNNEL_TOKEN.
+name: macOS Remote Desktop (CF Tunnel)
 
 on:
   workflow_dispatch:
@@ -22,6 +22,8 @@ concurrency:
 env:
   VNC_USER: runner
   VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+  CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+  PUBLIC_HOST: xai.logincore.me
   DURATION_MIN: ${{ github.event.inputs.duration_minutes }}
 
 jobs:
@@ -30,11 +32,13 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Validate secret and duration
+      - name: Validate secrets and duration
         run: |
           set -euo pipefail
           [ -n "$VNC_PASSWORD" ] || { echo "Missing repository secret: VNC_PASSWORD"; exit 1; }
+          [ -n "$CF_TUNNEL_TOKEN" ] || { echo "Missing repository secret: CF_TUNNEL_TOKEN"; exit 1; }
           echo "::add-mask::$VNC_PASSWORD"
+          echo "::add-mask::$CF_TUNNEL_TOKEN"
           case "$DURATION_MIN" in
             ''|*[!0-9]*) DURATION_MIN=330 ;;
           esac
@@ -47,8 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 https://github.com/novnc/noVNC.git "$HOME/noVNC"
-          # Force legacy VNC auth (type 2). noVNC's Apple/ARD auth (type 30)
-          # is rejected by current macOS Screen Sharing.
+          # Force legacy VNC auth (type 2); noVNC's Apple/ARD auth fails on macOS.
           python3 - <<'PY'
           import pathlib, re
           p = pathlib.Path.home() / "noVNC" / "core" / "rfb.js"
@@ -60,7 +63,7 @@ jobs:
           PY
           python3 -m venv "$HOME/novnc-venv"
           "$HOME/novnc-venv/bin/pip" install --quiet --upgrade pip
-          "$HOME/novnc-venv/bin/pip" install --quiet websockify numpy pyDes
+          "$HOME/novnc-venv/bin/pip" install --quiet websockify numpy
           if ! command -v cloudflared >/dev/null 2>&1; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install cloudflared
           fi
@@ -74,20 +77,6 @@ jobs:
           esac
           echo "CONSOLE_USER=$CONSOLE_USER" >> "$GITHUB_ENV"
           echo "Console user: $CONSOLE_USER"
-
-          # Optionally set the console account password (used by native clients);
-          # noVNC now uses legacy VNC auth, so this is not allowed to block setup.
-          if ! sudo sysadminctl -resetPasswordFor "$CONSOLE_USER" -newPassword "$VNC_PASSWORD" >/dev/null 2>&1; then
-            if ! printf '%s\n' "$VNC_PASSWORD" | sudo dscl . -passwd "/Users/$CONSOLE_USER" >/dev/null 2>&1; then
-              echo "WARNING: could not set the macOS account password; legacy VNC auth will be used"
-            fi
-          fi
-          if sudo dscl . -authonly "$CONSOLE_USER" "$VNC_PASSWORD" >/dev/null 2>&1; then
-            echo "macOS account password: OK"
-          else
-            echo "WARNING: macOS account password was not accepted; using legacy VNC auth"
-          fi
-          sudo sysadminctl -secureTokenStatus "$CONSOLE_USER" 2>&1 || true
 
           K=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
           sudo "$K" -activate -configure -access -on -users "$CONSOLE_USER" -privs -all
@@ -110,61 +99,7 @@ jobs:
           nc -z 127.0.0.1 5900 2>/dev/null || { echo "Screen Sharing is not listening on port 5900"; exit 1; }
           echo "Screen Sharing is listening on port 5900"
 
-          # Report the RFB security types so auth problems are diagnosable.
-          python3 - <<'PY'
-          import socket
-          try:
-              s = socket.create_connection(("127.0.0.1", 5900), 5)
-              s.settimeout(5)
-              print("RFB version:", s.recv(12))
-              s.sendall(b"RFB 003.008\n")
-              n = s.recv(1)
-              if n:
-                  types = list(s.recv(n[0]))
-                  print("RFB security types:", types)
-              s.close()
-          except Exception as e:
-              print("RFB probe failed:", e)
-          PY
-
-          # Verify legacy VNC auth (type 2) before advertising the session.
-          "$HOME/novnc-venv/bin/python" - <<'PY'
-          import os, socket, sys
-          def recvn(s, n):
-              b = b""
-              while len(b) < n:
-                  c = s.recv(n - len(b))
-                  if not c:
-                      raise EOFError("connection closed")
-                  b += c
-              return b
-          try:
-              from pyDes import des, ECB
-          except Exception as e:
-              print("legacy auth probe skipped:", e)
-              sys.exit(0)
-          password = os.environ["VNC_PASSWORD"].encode()[:8].ljust(8, b"\0")
-          key = bytes(int(f"{b:08b}"[::-1], 2) for b in password)
-          try:
-              s = socket.create_connection(("127.0.0.1", 5900), 5)
-              s.settimeout(5)
-              recvn(s, 12)
-              s.sendall(b"RFB 003.008\n")
-              types = list(recvn(s, recvn(s, 1)[0]))
-              if 2 not in types:
-                  print("legacy VNC auth: type 2 not offered")
-                  sys.exit(0)
-              s.sendall(bytes([2]))
-              challenge = recvn(s, 16)
-              s.sendall(des(key, ECB).encrypt(challenge))
-              result = int.from_bytes(recvn(s, 4), "big")
-              print("legacy VNC auth:", "OK" if result == 0 else f"FAILED (result {result})")
-              s.close()
-          except Exception as e:
-              print("legacy auth probe failed:", e)
-          PY
-
-      - name: Start noVNC behind a quick tunnel
+      - name: Start noVNC and named tunnel
         run: |
           set -euo pipefail
           nohup "$HOME/novnc-venv/bin/websockify" --web "$HOME/noVNC" 127.0.0.1:6080 127.0.0.1:5900 > /tmp/websockify.log 2>&1 &
@@ -175,50 +110,37 @@ jobs:
           done
           curl -fsS http://127.0.0.1:6080/vnc.html >/dev/null || { echo "noVNC failed to start"; cat /tmp/websockify.log; exit 1; }
 
-          nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 --logfile /tmp/cloudflared.log > /tmp/cloudflared.out 2>&1 &
+          nohup cloudflared tunnel --no-autoupdate run --token "$CF_TUNNEL_TOKEN" > /tmp/cloudflared.log 2>&1 &
           echo $! > /tmp/cloudflared.pid
 
-          PUBLIC_URL=""
-          for i in $(seq 1 30); do
-            PUBLIC_URL=$(grep -oE 'https://[A-Za-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log /tmp/cloudflared.out 2>/dev/null | head -1 | grep -oE 'https://[A-Za-z0-9-]+\.trycloudflare\.com' || true)
-            [ -n "$PUBLIC_URL" ] && break
-            sleep 2
-          done
-          if [ -z "$PUBLIC_URL" ]; then
-            echo "cloudflared failed to start:"
-            tail -30 /tmp/cloudflared.log /tmp/cloudflared.out 2>/dev/null || true
-            exit 1
-          fi
+          NOVNC_URL="https://$PUBLIC_HOST/vnc.html?autoconnect=1&resize=scale&reconnect=1"
+          echo "NOVNC_URL=$NOVNC_URL" >> "$GITHUB_ENV"
 
-          # Quick-tunnel DNS can lag; probe for up to 3 minutes, but never fail the session.
           TUNNEL_OK=0
-          for i in $(seq 1 90); do
-            if curl -4 -fsS --max-time 10 "$PUBLIC_URL/vnc.html" >/dev/null 2>&1; then
+          for i in $(seq 1 30); do
+            if curl -4 -fsS --max-time 10 "$NOVNC_URL" >/dev/null 2>&1; then
               TUNNEL_OK=1
               break
             fi
             sleep 2
           done
           if [ "$TUNNEL_OK" -ne 1 ]; then
-            echo "WARNING: public URL not reachable from the runner yet: $PUBLIC_URL"
-            echo "--- DNS ---"
-            nslookup "${PUBLIC_URL#https://}" 2>&1 | tail -10 || true
-            echo "--- curl ---"
-            curl -4 -v --max-time 10 "$PUBLIC_URL/vnc.html" 2>&1 | tail -20 || true
+            echo "WARNING: public URL not reachable from the runner yet: $NOVNC_URL"
+            tail -20 /tmp/cloudflared.log || true
           else
             echo "Public URL probe OK"
           fi
 
-          NOVNC_URL="${PUBLIC_URL}/vnc.html?autoconnect=1&resize=scale&reconnect=1"
-          echo "NOVNC_URL=$NOVNC_URL" >> "$GITHUB_ENV"
           echo "noVNC: $NOVNC_URL"
-          echo "Password: repository secret VNC_PASSWORD (legacy VNC; if a username is asked, use $CONSOLE_USER)"
+          echo "Username (only if asked): $CONSOLE_USER"
+          echo "Password: first 8 chars of VNC_PASSWORD"
           {
-            echo "### noVNC ready"
+            echo "### macOS desktop ready"
             echo ""
             echo "[Open the macOS desktop]($NOVNC_URL)"
             echo ""
-            echo "Password: repository secret \`VNC_PASSWORD\` (legacy VNC; if a username is asked, use \`$CONSOLE_USER\`)"
+            echo "Username (only if asked): \`$CONSOLE_USER\`"
+            echo "Password: first 8 chars of \`VNC_PASSWORD\` (legacy VNC)"
             echo ""
             echo "Closes in $DURATION_MIN minutes."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -227,7 +149,6 @@ jobs:
         run: |
           set -uo pipefail
           END=$((SECONDS + DURATION_MIN * 60))
-          LAST_URL="$NOVNC_URL"
 
           while [ "$SECONDS" -lt "$END" ]; do
             PID=$(cat /tmp/websockify.pid 2>/dev/null || echo 0)
@@ -239,20 +160,9 @@ jobs:
 
             PID=$(cat /tmp/cloudflared.pid 2>/dev/null || echo 0)
             if [ "$PID" -gt 0 ] && ! kill -0 "$PID" 2>/dev/null; then
-              echo "[$(date)] cloudflared died, restarting (URL will change)..."
-              nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 --logfile /tmp/cloudflared.log > /tmp/cloudflared.out 2>&1 &
+              echo "[$(date)] cloudflared died, restarting..."
+              nohup cloudflared tunnel --no-autoupdate run --token "$CF_TUNNEL_TOKEN" > /tmp/cloudflared.log 2>&1 &
               echo $! > /tmp/cloudflared.pid
-              sleep 5
-              NEW_URL=$(grep -oE 'https://[A-Za-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log /tmp/cloudflared.out 2>/dev/null | head -1 | grep -oE 'https://[A-Za-z0-9-]+\.trycloudflare\.com' || true)
-              if [ -n "$NEW_URL" ]; then
-                LAST_URL="${NEW_URL}/vnc.html?autoconnect=1&resize=scale&reconnect=1"
-                echo "New noVNC URL: $LAST_URL"
-                {
-                  echo "### noVNC URL changed"
-                  echo ""
-                  echo "[Open the macOS desktop]($LAST_URL)"
-                } >> "$GITHUB_STEP_SUMMARY"
-              fi
             fi
 
             if ! nc -z 127.0.0.1 5900 2>/dev/null; then
@@ -262,6 +172,6 @@ jobs:
               sleep 5
             fi
 
-            echo "[$(date)] remaining $(( (END - SECONDS) / 60 )) min; $LAST_URL"
+            echo "[$(date)] remaining $(( (END - SECONDS) / 60 )) min; $NOVNC_URL (user: $CONSOLE_USER)"
             sleep 30
           done
