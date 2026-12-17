@@ -1,6 +1,6 @@
-# Temporary macOS desktop over an ngrok TCP VNC tunnel (no browser WebSocket).
+# Temporary macOS desktop over an ngrok TCP tunnel (native VNC client).
 # Manual only. Secrets: VNC_PASSWORD, NGROK_AUTHTOKEN.
-# Connect with TigerVNC/TightVNC Viewer to the ngrok host:port.
+# Connect TigerVNC/TightVNC Viewer to the ngrok host:port, password = first 8 chars.
 name: macOS VNC (ngrok TCP)
 
 on:
@@ -45,10 +45,24 @@ jobs:
           echo "DURATION_MIN=$DURATION_MIN" >> "$GITHUB_ENV"
           echo "Session length: $DURATION_MIN minutes"
 
-      - name: Install ngrok
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install ngrok/ngrok/ngrok
+      - name: Install ngrok and build macVNC
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install ngrok/ngrok/ngrok libvncserver cmake
+          git clone --depth 1 https://github.com/LibVNC/macVNC.git "$HOME/macVNC"
+          sed -i '' 's/CMTimeMake(1, 60)/CMTimeMake(1, 30)/' "$HOME/macVNC/src/ScreenCapturer.m"
+          curl -fsSL "https://raw.githubusercontent.com/jjjjllll111/my-projects/main/.github/scripts/patch-macvnc.py" -o /tmp/patch-macvnc.py
+          python3 /tmp/patch-macvnc.py "$HOME/macVNC/src/mac.m"
+          (
+            cd "$HOME/macVNC"
+            mkdir -p build
+            cd build
+            cmake .. -DCMAKE_BUILD_TYPE=Release
+            cmake --build . -j"$(sysctl -n hw.ncpu)"
+          )
+          test -x "$HOME/macVNC/build/macVNC.app/Contents/MacOS/macVNC"
 
-      - name: Enable Screen Sharing
+      - name: Prepare GUI
         run: |
           set -euo pipefail
           CONSOLE_USER=$(stat -f '%Su' /dev/console 2>/dev/null || true)
@@ -57,33 +71,32 @@ jobs:
           esac
           echo "CONSOLE_USER=$CONSOLE_USER" >> "$GITHUB_ENV"
           echo "Console user: $CONSOLE_USER"
+          sudo pmset -a displaysleep 0 sleep 0 2>/dev/null || true
+          nohup caffeinate -dimsu > /tmp/caffeinate.log 2>&1 &
+          echo $! > /tmp/caffeinate.pid
+          sudo -u "$CONSOLE_USER" open -a Finder 2>/dev/null || true
+          sudo -u "$CONSOLE_USER" osascript -e 'tell application "Finder" to activate' 2>/dev/null || true
+          sudo -u "$CONSOLE_USER" caffeinate -u -t 3 2>/dev/null || true
+          sleep 2
 
-          K=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
-          sudo "$K" -activate -configure -access -on -users "$CONSOLE_USER" -privs -all
-          sudo "$K" -configure -clientopts -setvnclegacy -vnclegacy yes -setreqperm -reqperm no || true
-          sudo "$K" -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$VNC_PASSWORD" || true
-
-          # Legacy VNC password file: RFB only carries 8 bytes.
-          printf '%s\n' "$VNC_PASSWORD" | perl -we 'BEGIN { @k = unpack "C*", pack "H*", "1734516E8BA8C5E2FF1C39567390ADCA" }; $_ = <>; chomp; s/^(.{8}).*/$1/; @p = unpack "C*", $_; foreach (@k) { printf "%02X", $_ ^ (shift @p || 0) }; print "\n"' | sudo tee /Library/Preferences/com.apple.VNCSettings.txt >/dev/null
-          sudo chown root:wheel /Library/Preferences/com.apple.VNCSettings.txt 2>/dev/null || true
-
-          sudo "$K" -restart -agent >/dev/null 2>&1 || true
-          sudo launchctl enable system/com.apple.screensharing >/dev/null 2>&1 || true
-          sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist >/dev/null 2>&1 \
-            || sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist >/dev/null 2>&1 || true
-
-          for i in $(seq 1 30); do
-            nc -z 127.0.0.1 5900 2>/dev/null && break
-            sleep 2
-          done
-          nc -z 127.0.0.1 5900 2>/dev/null || { echo "Screen Sharing is not listening on port 5900"; exit 1; }
-          echo "Screen Sharing is listening on port 5900"
-
-      - name: Start ngrok TCP tunnel
+      - name: Start macVNC and ngrok TCP
         run: |
           set -euo pipefail
+          nohup "$HOME/macVNC/build/macVNC.app/Contents/MacOS/macVNC" -rfbport 5901 -passwd "${VNC_PASSWORD:0:8}" > /tmp/macvnc.log 2>&1 &
+          echo $! > /tmp/macvnc.pid
+          for i in $(seq 1 20); do
+            nc -z 127.0.0.1 5901 2>/dev/null && break
+            sleep 1
+          done
+          if ! nc -z 127.0.0.1 5901 2>/dev/null; then
+            echo "macVNC failed to start:"
+            cat /tmp/macvnc.log
+            exit 1
+          fi
+          tail -20 /tmp/macvnc.log || true
+
           ngrok config add-authtoken "$NGROK_AUTHTOKEN" >/dev/null
-          nohup ngrok tcp 5900 --log=stdout > /tmp/ngrok.log 2>&1 &
+          nohup ngrok tcp 5901 --log=stdout > /tmp/ngrok.log 2>&1 &
           echo $! > /tmp/ngrok.pid
 
           ADDR=""
@@ -110,7 +123,7 @@ jobs:
             echo "Username (only if asked): \`$CONSOLE_USER\`"
             echo "Password: first 8 chars of \`VNC_PASSWORD\`"
             echo ""
-            echo "Use TigerVNC Viewer or TightVNC Viewer; RealVNC may try Apple auth."
+            echo "Use TigerVNC Viewer or TightVNC Viewer."
             echo "Closes in $DURATION_MIN minutes."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -121,10 +134,19 @@ jobs:
           LAST_ADDR="$NGROK_ADDR"
 
           while [ "$SECONDS" -lt "$END" ]; do
+            PID=$(cat /tmp/macvnc.pid 2>/dev/null || echo 0)
+            if { [ "$PID" -gt 0 ] && ! kill -0 "$PID" 2>/dev/null; } || ! nc -z 127.0.0.1 5901 2>/dev/null; then
+              echo "[$(date)] macVNC is down, restarting..."
+              kill "$PID" 2>/dev/null || true
+              nohup "$HOME/macVNC/build/macVNC.app/Contents/MacOS/macVNC" -rfbport 5901 -passwd "${VNC_PASSWORD:0:8}" > /tmp/macvnc.log 2>&1 &
+              echo $! > /tmp/macvnc.pid
+              sleep 3
+            fi
+
             PID=$(cat /tmp/ngrok.pid 2>/dev/null || echo 0)
             if [ "$PID" -gt 0 ] && ! kill -0 "$PID" 2>/dev/null; then
               echo "[$(date)] ngrok died, restarting (address will change)..."
-              nohup ngrok tcp 5900 --log=stdout > /tmp/ngrok.log 2>&1 &
+              nohup ngrok tcp 5901 --log=stdout > /tmp/ngrok.log 2>&1 &
               echo $! > /tmp/ngrok.pid
               sleep 5
               NEW=$(curl -fsS http://127.0.0.1:4040/api/tunnels 2>/dev/null | grep -o '"public_url":"tcp://[^"]*"' | head -1 | cut -d'"' -f4 | sed 's#^tcp://##' || true)
@@ -137,13 +159,6 @@ jobs:
                   echo "\`$LAST_ADDR\`"
                 } >> "$GITHUB_STEP_SUMMARY"
               fi
-            fi
-
-            if ! nc -z 127.0.0.1 5900 2>/dev/null; then
-              echo "[$(date)] Screen Sharing is down, restarting the agent..."
-              sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -restart -agent >/dev/null 2>&1 || true
-              sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist >/dev/null 2>&1 || true
-              sleep 5
             fi
 
             echo "[$(date)] remaining $(( (END - SECONDS) / 60 )) min; $LAST_ADDR (user: $CONSOLE_USER)"
