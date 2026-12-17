@@ -1,0 +1,147 @@
+# Temporary macOS desktop over a raw TCP VNC tunnel (no browser WebSocket).
+# Manual only. Secret: VNC_PASSWORD (classic VNC uses its first 8 chars).
+# Connect with TigerVNC/TightVNC Viewer to bore.pub:PORT.
+name: macOS VNC (TCP)
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "Session length in minutes (5-330; default 330 = 5.5h)"
+        required: false
+        default: 330
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: mac-vnc-tcp
+  cancel-in-progress: false
+
+env:
+  VNC_USER: runner
+  VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+  DURATION_MIN: ${{ github.event.inputs.duration_minutes }}
+
+jobs:
+  desktop:
+    runs-on: macos-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Validate secret and duration
+        run: |
+          set -euo pipefail
+          [ -n "$VNC_PASSWORD" ] || { echo "Missing repository secret: VNC_PASSWORD"; exit 1; }
+          echo "::add-mask::$VNC_PASSWORD"
+          case "$DURATION_MIN" in
+            ''|*[!0-9]*) DURATION_MIN=330 ;;
+          esac
+          [ "$DURATION_MIN" -lt 5 ] && DURATION_MIN=5
+          [ "$DURATION_MIN" -gt 330 ] && DURATION_MIN=330
+          echo "DURATION_MIN=$DURATION_MIN" >> "$GITHUB_ENV"
+          echo "Session length: $DURATION_MIN minutes"
+
+      - name: Install bore
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install bore-cli
+
+      - name: Enable Screen Sharing
+        run: |
+          set -euo pipefail
+          CONSOLE_USER=$(stat -f '%Su' /dev/console 2>/dev/null || true)
+          case "$CONSOLE_USER" in
+            ""|root|loginwindow) CONSOLE_USER="$VNC_USER" ;;
+          esac
+          echo "CONSOLE_USER=$CONSOLE_USER" >> "$GITHUB_ENV"
+          echo "Console user: $CONSOLE_USER"
+
+          K=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
+          sudo "$K" -activate -configure -access -on -users "$CONSOLE_USER" -privs -all
+          sudo "$K" -configure -clientopts -setvnclegacy -vnclegacy yes -setreqperm -reqperm no || true
+          sudo "$K" -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw "$VNC_PASSWORD" || true
+
+          # Legacy VNC password file: RFB only carries 8 bytes.
+          printf '%s\n' "$VNC_PASSWORD" | perl -we 'BEGIN { @k = unpack "C*", pack "H*", "1734516E8BA8C5E2FF1C39567390ADCA" }; $_ = <>; chomp; s/^(.{8}).*/$1/; @p = unpack "C*", $_; foreach (@k) { printf "%02X", $_ ^ (shift @p || 0) }; print "\n"' | sudo tee /Library/Preferences/com.apple.VNCSettings.txt >/dev/null
+          sudo chown root:wheel /Library/Preferences/com.apple.VNCSettings.txt 2>/dev/null || true
+
+          sudo "$K" -restart -agent >/dev/null 2>&1 || true
+          sudo launchctl enable system/com.apple.screensharing >/dev/null 2>&1 || true
+          sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist >/dev/null 2>&1 \
+            || sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist >/dev/null 2>&1 || true
+
+          for i in $(seq 1 30); do
+            nc -z 127.0.0.1 5900 2>/dev/null && break
+            sleep 2
+          done
+          nc -z 127.0.0.1 5900 2>/dev/null || { echo "Screen Sharing is not listening on port 5900"; exit 1; }
+          echo "Screen Sharing is listening on port 5900"
+
+      - name: Start bore TCP tunnel
+        run: |
+          set -euo pipefail
+          nohup bore local 5900 --to bore.pub > /tmp/bore.log 2>&1 &
+          echo $! > /tmp/bore.pid
+
+          ADDR=""
+          for i in $(seq 1 30); do
+            ADDR=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -1 || true)
+            [ -n "$ADDR" ] && break
+            sleep 2
+          done
+          if [ -z "$ADDR" ]; then
+            echo "bore failed to start:"
+            cat /tmp/bore.log
+            exit 1
+          fi
+
+          echo "BORE_ADDR=$ADDR" >> "$GITHUB_ENV"
+          echo "VNC address: $ADDR"
+          echo "Username (only if asked): $CONSOLE_USER"
+          echo "Password: first 8 chars of VNC_PASSWORD"
+          {
+            echo "### macOS VNC ready (TCP)"
+            echo ""
+            echo "Address: \`$ADDR\`"
+            echo ""
+            echo "Username (only if asked): \`$CONSOLE_USER\`"
+            echo "Password: first 8 chars of \`VNC_PASSWORD\`"
+            echo ""
+            echo "Use TigerVNC Viewer or TightVNC Viewer; RealVNC may try Apple auth."
+            echo "Closes in $DURATION_MIN minutes."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep desktop alive
+        run: |
+          set -uo pipefail
+          END=$((SECONDS + DURATION_MIN * 60))
+          LAST_ADDR="$BORE_ADDR"
+
+          while [ "$SECONDS" -lt "$END" ]; do
+            PID=$(cat /tmp/bore.pid 2>/dev/null || echo 0)
+            if [ "$PID" -gt 0 ] && ! kill -0 "$PID" 2>/dev/null; then
+              echo "[$(date)] bore died, restarting (port will change)..."
+              nohup bore local 5900 --to bore.pub > /tmp/bore.log 2>&1 &
+              echo $! > /tmp/bore.pid
+              sleep 5
+              NEW=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -1 || true)
+              if [ -n "$NEW" ]; then
+                LAST_ADDR="$NEW"
+                echo "New VNC address: $LAST_ADDR"
+                {
+                  echo "### VNC address changed"
+                  echo ""
+                  echo "\`$LAST_ADDR\`"
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+
+            if ! nc -z 127.0.0.1 5900 2>/dev/null; then
+              echo "[$(date)] Screen Sharing is down, restarting the agent..."
+              sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -restart -agent >/dev/null 2>&1 || true
+              sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist >/dev/null 2>&1 || true
+              sleep 5
+            fi
+
+            echo "[$(date)] remaining $(( (END - SECONDS) / 60 )) min; $LAST_ADDR (user: $CONSOLE_USER)"
+            sleep 30
+          done
