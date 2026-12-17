@@ -1,7 +1,7 @@
-# Temporary macOS desktop over a raw TCP VNC tunnel (no browser WebSocket).
-# Manual only. Secret: VNC_PASSWORD (classic VNC uses its first 8 chars).
-# Connect with TigerVNC/TightVNC Viewer to bore.pub:PORT.
-name: macOS VNC (TCP)
+# Temporary macOS desktop over an ngrok TCP VNC tunnel (no browser WebSocket).
+# Manual only. Secrets: VNC_PASSWORD, NGROK_AUTHTOKEN.
+# Connect with TigerVNC/TightVNC Viewer to the ngrok host:port.
+name: macOS VNC (ngrok TCP)
 
 on:
   workflow_dispatch:
@@ -21,6 +21,7 @@ concurrency:
 env:
   VNC_USER: runner
   VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+  NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
   DURATION_MIN: ${{ github.event.inputs.duration_minutes }}
 
 jobs:
@@ -29,11 +30,13 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Validate secret and duration
+      - name: Validate secrets and duration
         run: |
           set -euo pipefail
           [ -n "$VNC_PASSWORD" ] || { echo "Missing repository secret: VNC_PASSWORD"; exit 1; }
+          [ -n "$NGROK_AUTHTOKEN" ] || { echo "Missing repository secret: NGROK_AUTHTOKEN"; exit 1; }
           echo "::add-mask::$VNC_PASSWORD"
+          echo "::add-mask::$NGROK_AUTHTOKEN"
           case "$DURATION_MIN" in
             ''|*[!0-9]*) DURATION_MIN=330 ;;
           esac
@@ -42,8 +45,8 @@ jobs:
           echo "DURATION_MIN=$DURATION_MIN" >> "$GITHUB_ENV"
           echo "Session length: $DURATION_MIN minutes"
 
-      - name: Install bore
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install bore-cli
+      - name: Install ngrok
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install ngrok/ngrok/ngrok
 
       - name: Enable Screen Sharing
         run: |
@@ -76,30 +79,31 @@ jobs:
           nc -z 127.0.0.1 5900 2>/dev/null || { echo "Screen Sharing is not listening on port 5900"; exit 1; }
           echo "Screen Sharing is listening on port 5900"
 
-      - name: Start bore TCP tunnel
+      - name: Start ngrok TCP tunnel
         run: |
           set -euo pipefail
-          nohup bore local 5900 --to bore.pub > /tmp/bore.log 2>&1 &
-          echo $! > /tmp/bore.pid
+          ngrok config add-authtoken "$NGROK_AUTHTOKEN" >/dev/null
+          nohup ngrok tcp 5900 --log=stdout > /tmp/ngrok.log 2>&1 &
+          echo $! > /tmp/ngrok.pid
 
           ADDR=""
           for i in $(seq 1 30); do
-            ADDR=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -1 || true)
+            ADDR=$(curl -fsS http://127.0.0.1:4040/api/tunnels 2>/dev/null | grep -o '"public_url":"tcp://[^"]*"' | head -1 | cut -d'"' -f4 | sed 's#^tcp://##' || true)
             [ -n "$ADDR" ] && break
             sleep 2
           done
           if [ -z "$ADDR" ]; then
-            echo "bore failed to start:"
-            cat /tmp/bore.log
+            echo "ngrok failed to start:"
+            tail -30 /tmp/ngrok.log || true
             exit 1
           fi
 
-          echo "BORE_ADDR=$ADDR" >> "$GITHUB_ENV"
+          echo "NGROK_ADDR=$ADDR" >> "$GITHUB_ENV"
           echo "VNC address: $ADDR"
           echo "Username (only if asked): $CONSOLE_USER"
           echo "Password: first 8 chars of VNC_PASSWORD"
           {
-            echo "### macOS VNC ready (TCP)"
+            echo "### macOS VNC ready (ngrok TCP)"
             echo ""
             echo "Address: \`$ADDR\`"
             echo ""
@@ -114,16 +118,16 @@ jobs:
         run: |
           set -uo pipefail
           END=$((SECONDS + DURATION_MIN * 60))
-          LAST_ADDR="$BORE_ADDR"
+          LAST_ADDR="$NGROK_ADDR"
 
           while [ "$SECONDS" -lt "$END" ]; do
-            PID=$(cat /tmp/bore.pid 2>/dev/null || echo 0)
+            PID=$(cat /tmp/ngrok.pid 2>/dev/null || echo 0)
             if [ "$PID" -gt 0 ] && ! kill -0 "$PID" 2>/dev/null; then
-              echo "[$(date)] bore died, restarting (port will change)..."
-              nohup bore local 5900 --to bore.pub > /tmp/bore.log 2>&1 &
-              echo $! > /tmp/bore.pid
+              echo "[$(date)] ngrok died, restarting (address will change)..."
+              nohup ngrok tcp 5900 --log=stdout > /tmp/ngrok.log 2>&1 &
+              echo $! > /tmp/ngrok.pid
               sleep 5
-              NEW=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -1 || true)
+              NEW=$(curl -fsS http://127.0.0.1:4040/api/tunnels 2>/dev/null | grep -o '"public_url":"tcp://[^"]*"' | head -1 | cut -d'"' -f4 | sed 's#^tcp://##' || true)
               if [ -n "$NEW" ]; then
                 LAST_ADDR="$NEW"
                 echo "New VNC address: $LAST_ADDR"
