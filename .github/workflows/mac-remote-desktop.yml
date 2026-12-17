@@ -63,7 +63,7 @@ jobs:
           PY
           python3 -m venv "$HOME/novnc-venv"
           "$HOME/novnc-venv/bin/pip" install --quiet --upgrade pip
-          "$HOME/novnc-venv/bin/pip" install --quiet websockify numpy
+          "$HOME/novnc-venv/bin/pip" install --quiet websockify numpy pillow
           if ! command -v cloudflared >/dev/null 2>&1; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install cloudflared
           fi
@@ -98,6 +98,32 @@ jobs:
           done
           nc -z 127.0.0.1 5900 2>/dev/null || { echo "Screen Sharing is not listening on port 5900"; exit 1; }
           echo "Screen Sharing is listening on port 5900"
+
+      - name: Wake display and verify framebuffer
+        run: |
+          set -uo pipefail
+          sudo pmset -a displaysleep 0 sleep 0 2>/dev/null || true
+          nohup caffeinate -dimsu > /tmp/caffeinate.log 2>&1 &
+          echo $! > /tmp/caffeinate.pid
+          sudo -u "$CONSOLE_USER" open -a Finder 2>/dev/null || true
+          sudo -u "$CONSOLE_USER" osascript -e 'tell application "Finder" to activate' 2>/dev/null || true
+          sudo -u "$CONSOLE_USER" caffeinate -u -t 3 2>/dev/null || true
+          sleep 3
+          sudo -u "$CONSOLE_USER" screencapture -x /tmp/screen.png 2>/tmp/screencapture.err || true
+          cat /tmp/screencapture.err 2>/dev/null || true
+          if [ -f /tmp/screen.png ]; then
+            "$HOME/novnc-venv/bin/python" - <<'PY'
+          from PIL import Image
+          im = Image.open("/tmp/screen.png").convert("RGB")
+          small = im.resize((32, 32))
+          px = list(small.getdata())
+          avg = tuple(sum(c[i] for c in px) // len(px) for i in range(3))
+          nonblack = sum(1 for r, g, b in px if r + g + b > 30)
+          print(f"screencapture {im.size} avg={avg} nonblack={nonblack}/{len(px)}")
+          PY
+          else
+            echo "screencapture produced no file"
+          fi
 
       - name: Start noVNC and named tunnel
         run: |
